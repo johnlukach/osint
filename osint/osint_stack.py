@@ -1,5 +1,8 @@
 from aws_cdk import (
+    CfnOutput,
+    CfnParameter,
     Stack,
+    aws_codebuild as _codebuild,
     aws_iam as _iam
 )
 
@@ -11,6 +14,53 @@ class OsintStack(Stack):
         super().__init__(scope, construct_id, **kwargs)
 
         account = Stack.of(self).account
+
+        connection = CfnParameter(
+            self, 'GitHubConnectionArn',
+            type = 'String',
+            description = 'ARN of the existing GitHub CodeConnections connection'
+        )
+
+        runner_role = _iam.Role(
+            self, 'GitHubRunnerRole',
+            assumed_by = _iam.ServicePrincipal('codebuild.amazonaws.com'),
+            inline_policies = {
+                'Connection': _iam.PolicyDocument(
+                    statements = [
+                        _iam.PolicyStatement(
+                            actions = [
+                                'codeconnections:GetConnection',
+                                'codeconnections:GetConnectionToken',
+                                'codeconnections:UseConnection'
+                            ],
+                            resources = [connection.value_as_string]
+                        )
+                    ]
+                )
+            }
+        )
+
+        runner = _codebuild.Project(
+            self, 'GitHubRunner',
+            project_name = 'osint',
+            role = runner_role,
+            source = _codebuild.Source.git_hub(
+                owner = 'johnlukach',
+                repo = 'osint',
+                webhook = True,
+                report_build_status = False,
+                webhook_filters = [
+                    _codebuild.FilterGroup.in_event_of(_codebuild.EventAction.WORKFLOW_JOB_QUEUED)
+                ]
+            ),
+            environment = _codebuild.BuildEnvironment(
+                build_image = _codebuild.LinuxBuildImage.STANDARD_7_0
+            )
+        )
+        runner.node.default_child.add_property_override('Source.Auth', {
+            'Type': 'CODECONNECTIONS',
+            'Resource': connection.value_as_string
+        })
 
         provider = _iam.OpenIdConnectProvider(
             self, 'provider',
@@ -25,11 +75,13 @@ class OsintStack(Stack):
             assumed_by = _iam.WebIdentityPrincipal(provider.open_id_connect_provider_arn).with_conditions(
                 {
                     "StringLike": {
-                        "token.actions.githubusercontent.com:sub": "repo:jblukach@84751182/osint@683256204:*"
+                        "token.actions.githubusercontent.com:sub": "repo:johnlukach@371050659/osint@683256204:*"
                     }
                 }
             )
         )
+
+        CfnOutput(self, 'GitHubActionsRoleArn', value = github.role_arn)
 
         github.add_managed_policy(
             _iam.ManagedPolicy.from_aws_managed_policy_name(

@@ -27,11 +27,11 @@ builds; available CSVs are still used.
 
 | Stack | What's in it |
 | --- | --- |
-| `OsintStack` | GitHub Actions OIDC role used for deployments |
+| `OsintStack` | GitHub Actions CodeBuild runner and OIDC role used for deployments |
 | `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets with 1 day expiration, plus `osint-built-<region>-<account>` without expiration; no versioning |
 | `OsintS3Use1` | Built bucket only in us-east-1, without expiration or versioning |
 | `OsintS3Usw2` | Built bucket only in us-west-2, without expiration or versioning |
-| `OsintDb` | `source` and `tld` DynamoDB tables |
+| `OsintDb` | `source` DynamoDB table and three-region `tld` global table |
 | `OsintTld` | ARM TLD refresh Lambda; daily schedule `cron(0 0 ? * * *)` at midnight UTC |
 | `OsintList` | `list` Lambda, hourly schedule, `osint-download` queue and `osint-download-dlq` |
 | `OsintLayer` | DuckDB Python 3.14 ARM64 layer sourced from `s3://packages-use2-lukach-io/duckdb.zip` |
@@ -65,9 +65,19 @@ files are uploaded; existing database objects and other objects are not pruned.
 or through `workflow_dispatch`. It uses the CodeBuild-hosted runner label
 `codebuild-osint-${{ github.run_id }}-${{ github.run_attempt }}` with the
 Ubuntu 7.0 image so `setup-python` can install Python 3.14. Configure
-the `osint` CodeBuild project for GitHub Actions runner jobs and add the
-repository secret `ROLE` with the deployment OIDC role ARN. CodeBuild setup is
-external to these stacks. The three DuckDB layer ZIPs, CDK bootstraps, TLD
+the runner by deploying `OsintStack` with an existing available GitHub
+CodeConnections connection in us-east-2. Its GitHub App needs access to this
+repository and permission to manage webhooks. Deploy the runner before relying
+on the workflow:
+
+```bash
+cdk deploy OsintStack --profile osint \
+  --parameters 'OsintStack:GitHubConnectionArn=<connection-arn>'
+```
+
+The connection ARN is retained for later stack updates. Set the repository
+secret `ROLE` to the `GitHubActionsRoleArn` stack output. The three DuckDB layer
+ZIPs, CDK bootstraps, TLD
 snapshot, and both built databases must already exist for the first publication.
 
 The job installs dependencies, runs the tests, deploys all CDK stacks, and only
@@ -75,8 +85,8 @@ after every deployment succeeds invokes `update` synchronously. It checks both
 the Lambda invocation metadata and the returned status, since AWS CLI success
 alone does not mean the Lambda succeeded. `OsintStack` grants the deployment
 role permission to invoke only the us-east-2 `update` function. Deploy that
-stack once using existing administrative credentials if the role is not yet set
-up. Workflow deployments are serialized to avoid competing deployments.
+stack initially using existing administrative credentials. Workflow deployments
+are serialized to avoid competing deployments.
 
 The post-deployment invocation uses the latest existing databases, without the
 scheduled current-hour requirement, so a deployment at any minute can restore
@@ -400,6 +410,11 @@ The TLD refresh Lambda fetches IANA's current list from
 snapshot item in the `tld` DynamoDB table (`pk = sk = TLD#`), containing a
 `tlds` string set and `last_updated` timestamp. The hourly DNS builder reads
 that snapshot with a consistent read; it does not call IANA.
+The `tld` table replicates from us-east-2 to us-east-1 and us-west-2 with
+eventual consistency. Each replica's resource policy allows the accounts in
+the us-east-2 `/account/agent` and `/account/beta` SSM parameters to use
+`GetItem` and `Query`. Cross-account callers also need identity-based permission
+and must specify the regional table ARN.
 The final dot-separated label must match a listed TLD, including punycode TLDs.
 Unknown TLDs are skipped and logged as `TLD` with counts per CSV. This validates
 the root-zone TLD, not domain registration, DNS resolution, or public suffixes

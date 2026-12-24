@@ -139,7 +139,7 @@ update_stack.add_stack_dependency(s3_stack)
 update_stack.add_stack_dependency(db_stack)
 
 cdk.Tags.of(app).add('Alias','osint')
-cdk.Tags.of(app).add('Domain','lukach.io')
-cdk.Tags.of(app).add('GitHub','https://github.com/jblukach/osint')
+cdk.Tags.of(app).add('GitHub','https://github.com/johnlukach/osint')
+cdk.Tags.of(app).add('Org','lukach.io')
 
 app.synth()

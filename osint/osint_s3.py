@@ -30,7 +30,7 @@ class OsintS3(Stack):
                 auto_delete_objects = True,
                 lifecycle_rules = [] if name == 'built' else [
                     _s3.LifecycleRule(
-                        expiration = Duration.days(1)
+                        expiration = Duration.days(2)
                     )
                 ]
             )

@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 import zipfile
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -20,9 +21,13 @@ class UpdateTests(unittest.TestCase):
         self.table.query.side_effect = [
             {
                 'Items': [
-                    {'kind': 'ip', 'attrib': 'ip-one', 'run': 'yes'},
+                    {'kind': 'ip', 'attrib': 'ip-one', 'fname': 'first', 'run': 'yes',
+                     'last_attempt': '2026-12-24T21:00:00+00:00', 'last_result': 'success',
+                     'last_success': '2026-12-24T21:00:05+00:00',
+                     'downloaded_count': Decimal('14'), 'skipped_count': Decimal('2')},
                     {'kind': 'ip', 'attrib': 'disabled', 'run': 'no'},
-                    {'kind': 'dns', 'attrib': 'dns-one', 'run': '2026-12-01'}
+                    {'kind': 'dns', 'attrib': 'dns-one', 'run': '2026-12-01',
+                     'last_result': 'error', 'last_error': 'HTTP 503', 'downloaded_count': Decimal('3')}
                 ],
                 'LastEvaluatedKey': {'pk': 'DL#', 'sk': 'first'}
             },
@@ -129,7 +134,21 @@ class UpdateTests(unittest.TestCase):
             spec.loader.exec_module(module)
             result = module.handler({}, None)
         self.assertEqual(result['headers']['Content-Type'], 'application/json')
-        self.assertEqual(result['body'], json.dumps({
+        attribution = json.loads(result['body'])
+        sources = attribution['attribution']
+        first = next(source for source in sources['addresses']['sources'] if source['status'] == 'on')
+        self.assertEqual(first, {
+            'source': 'ip-one', 'status': 'on', 'name': 'first',
+            'last_attempt': '2026-12-24T21:00:00+00:00', 'last_result': 'success',
+            'last_success': '2026-12-24T21:00:05+00:00',
+            'downloaded_count': 14, 'skipped_count': 2, 'last_error': None
+        })
+        failed = sources['domains']['sources'][0]
+        self.assertEqual((failed['last_result'], failed['last_error'], failed['downloaded_count']), ('error', 'HTTP 503', 3))
+        self.assertIsNone(sources['addresses']['sources'][0]['last_attempt'])
+        for group in sources.values():
+            group['sources'] = [{'source': source['source'], 'status': source['status']} for source in group['sources']]
+        self.assertEqual(attribution, {
             'attribution': {
                 'addresses': {'count': 4, 'sources': [
                     {'source': 'ip-one', 'status': 'error'},
@@ -142,7 +161,7 @@ class UpdateTests(unittest.TestCase):
                     {'source': 'dns-two', 'status': 'on'}
                 ]}
             }
-        }, indent=2))
+        })
 
     def test_empty_sources_have_zero_counts(self):
         self.table.query.side_effect = None

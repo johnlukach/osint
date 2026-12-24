@@ -69,6 +69,75 @@ class DownloadTests(unittest.TestCase):
                 self.assertEqual(str(download.parse_ip(line)), expected)
         self.assertIsNone(download.parse_ip('1.2.3.0/24'))
 
+    def test_adblock_keeps_only_simple_domain_block_rules(self):
+        self.assertEqual(download.parse_adblock('||Example.COM^'), 'example.com')
+        for line in ('@@||example.com^', '||*.example.com^', '||example.com^$important', '||example.com/path^'):
+            with self.subTest(line=line):
+                self.assertIsNone(download.parse_adblock(line))
+
+    def test_csv_column_extracts_only_the_requested_field(self):
+        csv_data = (
+            'indicator,type,ip,domain,observed_host\n'
+            '1.2.3.4:443,ip-port,1.2.3.4,,wrong.example\n'
+            '"irrelevant,description",domain,,Wanted.Example,other.example\n'
+            '[2001:db8::1]:443,ip-port,2001:db8::1,,another.example\n'
+        )
+        for kind, column, expected in (
+            ('ip', 'ip', '1.2.3.4,4,33\n2001:db8::1,6,33\n'),
+            ('dns', 'domain', 'wanted.example,0,33\n'),
+        ):
+            with self.subTest(kind=kind):
+                item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': kind, 'link': 'https://feed.example', 'column': column}
+                resources = Mock()
+                uploads = []
+
+                def fetch(link, headers, path):
+                    Path(path).write_text(csv_data)
+
+                def upload(path, bucket, name, **kwargs):
+                    uploads.append(Path(path).read_text())
+
+                resources.meta.client.upload_file.side_effect = upload
+                with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains', 'S3_ADDRESSES_BUCKET': 'addresses'}):
+                    with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
+                        download.handler({'Records': [{'body': json.dumps(item)}]}, None)
+                self.assertEqual(uploads, [expected])
+
+    def test_csv_missing_or_duplicate_column_pauses_without_upload(self):
+        item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://feed.example', 'column': 'domain'}
+        for content in ('ip,observed_host\n1.2.3.4,other.example\n', 'domain,domain\none.example,two.example\n'):
+            with self.subTest(content=content):
+                resources = Mock()
+
+                def fetch(link, headers, path):
+                    Path(path).write_text(content)
+
+                with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
+                    with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
+                        with self.assertLogs(level='WARNING') as logs:
+                            download.handler({'Records': [{'body': json.dumps(item)}]}, None)
+                self.assertIn('missing or duplicate CSV column', logs.output[0])
+                resources.meta.client.upload_file.assert_not_called()
+                self.assertEqual(resources.Table.return_value.update_item.call_args.kwargs['ExpressionAttributeValues'][':run'], datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'))
+
+    def test_adblock_handler_skips_exceptions_and_wildcards(self):
+        item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://feed.example', 'format': 'adblock'}
+        resources = Mock()
+        uploads = []
+
+        def fetch(link, headers, path):
+            Path(path).write_text('! comment\n||Example.COM^\n@@||allowed.example^\n||*.wild.example^\n')
+
+        def upload(path, bucket, name, **kwargs):
+            uploads.append(Path(path).read_text())
+
+        resources.meta.client.upload_file.side_effect = upload
+        with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
+            with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
+                with self.assertLogs(level='WARNING'):
+                    download.handler({'Records': [{'body': json.dumps(item)}]}, None)
+        self.assertEqual(uploads, ['example.com,0,33\n'])
+
     def test_handler_routes_deduplicates_and_summarizes(self):
         item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'run': 'yes', 'link': 'https://feed.example'}
         resources = {'dynamodb': Mock(), 's3': Mock()}
@@ -90,6 +159,8 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(uploads, [('domains', 'test.csv', 'example.com,0,33\nother.com,0,33\n')])
         self.assertEqual(len(logs.output), 1)
         self.assertIn('FORMAT DL#test 2 skipped, first: invalid', logs.output[0])
+        values = resources['dynamodb'].Table.return_value.update_item.call_args.kwargs['ExpressionAttributeValues']
+        self.assertEqual((values[':count'], values[':skipped']), (2, 2))
 
     def test_empty_result_does_not_upload(self):
         item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://feed.example'}
@@ -107,77 +178,60 @@ class DownloadTests(unittest.TestCase):
         self.assertIn('FORMAT DL#test no valid indicators; upload cancelled', logs.output[-1])
         self.assertTrue(all(record.levelno == download.logging.WARNING for record in logs.records))
         resources.meta.client.upload_file.assert_not_called()
-        resources.Table.return_value.update_item.assert_called_once_with(
-            Key={'pk': 'DL#', 'sk': 'DL#test'},
-            UpdateExpression='SET #run = :run',
-            ExpressionAttributeNames={'#run': 'run'},
-            ExpressionAttributeValues={':run': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}
-        )
+        updates = resources.Table.return_value.update_item.call_args_list
+        self.assertEqual(len(updates), 2)
+        self.assertEqual(updates[0].kwargs['ExpressionAttributeValues'][':result'], 'in_progress')
+        result = updates[1].kwargs['ExpressionAttributeValues']
+        self.assertEqual(result[':run'], datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'))
+        self.assertEqual(result[':error'], 'no valid indicators')
+        self.assertNotIn(':count', result)
 
     def test_http_status_errors_are_reported(self):
-        for link, message in (
-            ('https://feed.example', 'HTTP Status Code: 503'),
-            ('https://api.github.com/repos/example/feed/releases/latest', 'GitHub Release HTTP Status Code: 503'),
-        ):
-            with self.subTest(link=link):
-                response = Mock(status=503)
-                with patch.object(download.http, 'request', return_value=response):
-                    with self.assertRaisesRegex(download.urllib3.exceptions.HTTPError, message):
-                        download.download(link, {}, 'unused')
+        response = Mock(status=503, headers={'Server': 'LiteSpeed', 'Retry-After': '60', 'Set-Cookie': 'secret'})
+        response.read.return_value = b'Service unavailable'
+        with patch.object(download.http, 'request', return_value=response):
+            with self.assertLogs(level='WARNING') as logs:
+                with self.assertRaisesRegex(download.urllib3.exceptions.HTTPError, 'HTTP Status Code: 503'):
+                    download.download('https://feed.example', {}, 'unused')
+        self.assertIn('LiteSpeed', logs.output[0])
+        self.assertIn('Retry-After', logs.output[0])
+        self.assertIn('Service unavailable', logs.output[1])
+        self.assertNotIn('secret', ''.join(logs.output))
+        response.read.assert_called_once_with(2048)
+        response.release_conn.assert_called_once()
 
-    def test_invalid_github_metadata_warns_and_pauses(self):
-        item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://api.github.com/repos/example/feed/releases/latest'}
-        payloads = (
-            b'not JSON', b'\xff', b'null', b'[]', b'{}',
-            b'{"assets": null}', b'{"assets": {}}', b'{"assets": []}',
-            b'{"assets": [null]}', b'{"assets": [{}]}',
-            b'{"assets": [{"browser_download_url": 123}]}',
-            b'{"assets": [{"browser_download_url": ""}]}',
-            b'{"assets": [{"browser_download_url": "file:///tmp/feed"}]}',
-            b'{"assets": [{"browser_download_url": "https://[broken/"}]}',
-        )
-        for payload in payloads:
-            with self.subTest(payload=payload):
-                resources = Mock()
-                response = Mock(status=200, data=payload)
-                with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
-                    with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download.http, 'request', return_value=response) as request:
-                        with self.assertLogs(level='WARNING') as logs:
-                            result = download.handler({'Records': [{'body': json.dumps(item)}]}, None)
-                self.assertEqual(result['statusCode'], 200)
-                self.assertIn('Download Failed: DL#test', logs.output[0])
-                self.assertIn('GitHub Release:', logs.output[0])
-                request.assert_called_once()
-                resources.meta.client.upload_file.assert_not_called()
-                resources.Table.return_value.update_item.assert_called_once_with(
-                    Key={'pk': 'DL#', 'sk': 'DL#test'},
-                    UpdateExpression='SET #run = :run',
-                    ExpressionAttributeNames={'#run': 'run'},
-                    ExpressionAttributeValues={':run': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}
-                )
+    def test_http_error_body_timeout_preserves_status(self):
+        response = Mock(status=503, headers={})
+        response.read.side_effect = download.urllib3.exceptions.ReadTimeoutError(None, None, 'timed out')
+        with patch.object(download.http, 'request', return_value=response):
+            with self.assertLogs(level='WARNING') as logs:
+                with self.assertRaisesRegex(download.urllib3.exceptions.HTTPError, 'HTTP Status Code: 503'):
+                    download.download('https://feed.example', {}, 'unused')
+        self.assertIn('Unable to read HTTP error body', logs.output[1])
+        response.release_conn.assert_called_once()
 
-    def test_github_release_downloads_first_asset(self):
-        link = 'https://api.github.com/repos/example/feed/releases/latest'
-        asset_link = 'https://github.com/example/feed/releases/download/v1/feed.txt'
-        metadata = Mock(status=200, data=json.dumps({'assets': [
-            {'browser_download_url': asset_link},
-            {'browser_download_url': 'https://github.com/example/other.txt'},
-        ]}).encode())
+    def test_downloads_direct_release_url(self):
+        link = 'https://github.com/example/feed/releases/latest/download/feed.txt'
         response = Mock(status=200)
         response.stream.return_value = [b'example.com\n']
         headers = {'User-Agent': 'OSINT'}
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / 'feed'
-            with patch.object(download.http, 'request', side_effect=[metadata, response]) as request:
+            with patch.object(download.http, 'request', return_value=response) as request:
                 download.download(link, headers, path)
             self.assertEqual(path.read_bytes(), b'example.com\n')
-        self.assertEqual(request.call_args.args, ('GET', asset_link))
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args, ('GET', link))
         self.assertEqual(request.call_args.kwargs['headers'], headers)
         response.release_conn.assert_called_once()
 
     def test_fetch_failures_pause_skip_and_clean_partial_download(self):
         item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://feed.example'}
-        for error in (download.urllib3.exceptions.HTTPError('HTTP Status Code: 503'), download.urllib3.exceptions.ReadTimeoutError(None, item['link'], 'timed out')):
+        for error, expected in (
+            (download.urllib3.exceptions.HTTPError('HTTP Status Code: 503'), 'HTTP 503'),
+            (download.urllib3.exceptions.ReadTimeoutError(None, item['link'], 'timed out'), 'timeout'),
+            (download.urllib3.exceptions.MaxRetryError(None, item['link'], download.urllib3.exceptions.ConnectTimeoutError('timed out')), 'timeout'),
+        ):
             with self.subTest(error=str(error)):
                 resources = Mock()
                 paths = []
@@ -193,12 +247,14 @@ class DownloadTests(unittest.TestCase):
                             result = download.handler({'Records': [{'body': json.dumps(item)}]}, None)
                 self.assertEqual(result['statusCode'], 200)
                 self.assertIn('Download Failed: DL#test', logs.output[0])
-                resources.Table.return_value.update_item.assert_called_once_with(
-                    Key={'pk': 'DL#', 'sk': 'DL#test'},
-                    UpdateExpression='SET #run = :run',
-                    ExpressionAttributeNames={'#run': 'run'},
-                    ExpressionAttributeValues={':run': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}
-                )
+                updates = resources.Table.return_value.update_item.call_args_list
+                self.assertEqual(len(updates), 2)
+                self.assertEqual(updates[0].kwargs['ExpressionAttributeValues'][':result'], 'in_progress')
+                result = updates[1].kwargs['ExpressionAttributeValues']
+                self.assertEqual(result[':run'], datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'))
+                self.assertEqual((result[':result'], result[':error']), ('error', expected))
+                self.assertNotIn(':count', result)
+                self.assertEqual(result[':attempt'], updates[0].kwargs['ExpressionAttributeValues'][':attempt'])
                 resources.meta.client.upload_file.assert_not_called()
                 self.assertFalse(paths[0].parent.exists())
 
@@ -223,12 +279,12 @@ class DownloadTests(unittest.TestCase):
                             download.handler({'Records': [{'body': json.dumps(failed)}, {'body': json.dumps(good)}]}, None)
                 resources.meta.client.upload_file.assert_called_once()
                 self.assertEqual(resources.meta.client.upload_file.call_args.args[2], 'good.csv')
-                self.assertEqual(resources.Table.return_value.update_item.call_count, 2)
+                self.assertEqual(resources.Table.return_value.update_item.call_count, 4)
 
     def test_pause_failure_is_not_skipped(self):
         item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://feed.example'}
         resources = Mock()
-        resources.Table.return_value.update_item.side_effect = RuntimeError('database unavailable')
+        resources.Table.return_value.update_item.side_effect = [None, RuntimeError('database unavailable')]
         with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
             with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=download.urllib3.exceptions.HTTPError('503')):
                 with self.assertLogs(level='WARNING'), self.assertRaisesRegex(RuntimeError, 'database unavailable'):
@@ -241,7 +297,8 @@ class DownloadTests(unittest.TestCase):
             with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=ValueError('bad data')):
                 with self.assertRaisesRegex(ValueError, 'bad data'):
                     download.handler({'Records': [{'body': json.dumps(item)}]}, None)
-        resources.Table.return_value.update_item.assert_not_called()
+        resources.Table.return_value.update_item.assert_called_once()
+        self.assertEqual(resources.Table.return_value.update_item.call_args.kwargs['ExpressionAttributeValues'][':result'], 'in_progress')
 
     def test_successful_retry_clears_pause_after_upload(self):
         # A queued retry retains run=yes even after a failure pauses the table item.
@@ -252,7 +309,7 @@ class DownloadTests(unittest.TestCase):
             Path(path).write_text('example.com\n')
 
         def upload(*args, **kwargs):
-            resources.Table.return_value.update_item.assert_not_called()
+            resources.Table.return_value.update_item.assert_called_once()
 
         resources.meta.client.upload_file.side_effect = upload
         with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
@@ -260,12 +317,31 @@ class DownloadTests(unittest.TestCase):
                 result = download.handler({'Records': [{'body': json.dumps(item)}]}, None)
         self.assertEqual(result['statusCode'], 200)
         resources.meta.client.upload_file.assert_called_once()
-        resources.Table.return_value.update_item.assert_called_once_with(
-            Key={'pk': 'DL#', 'sk': 'DL#test'},
-            UpdateExpression='SET #run = :run',
-            ExpressionAttributeNames={'#run': 'run'},
-            ExpressionAttributeValues={':run': 'yes'}
+        updates = resources.Table.return_value.update_item.call_args_list
+        self.assertEqual(len(updates), 2)
+        start = updates[0].kwargs['ExpressionAttributeValues']
+        result = updates[1].kwargs['ExpressionAttributeValues']
+        self.assertEqual((result[':run'], result[':result'], result[':count'], result[':skipped']), ('yes', 'success', 1, 0))
+        self.assertEqual(start[':attempt'], result[':attempt'])
+        self.assertGreaterEqual(datetime.datetime.fromisoformat(result[':success']), datetime.datetime.fromisoformat(start[':attempt']))
+
+    def test_out_of_order_result_does_not_replace_newer_attempt(self):
+        table = Mock()
+        table.update_item.side_effect = download.ClientError(
+            {'Error': {'Code': 'ConditionalCheckFailedException', 'Message': 'newer attempt'}}, 'UpdateItem'
         )
+        with self.assertLogs(level='WARNING') as logs:
+            download.finish_attempt(table, {'pk': 'DL#', 'sk': 'DL#test'}, 'old-attempt', 'yes', count=1, skipped=0)
+        self.assertIn('Ignoring out-of-order result', logs.output[0])
+        self.assertEqual(table.update_item.call_args.kwargs['ConditionExpression'], '#attempt = :attempt')
+
+    def test_database_errors_on_completion_are_not_suppressed(self):
+        table = Mock()
+        table.update_item.side_effect = download.ClientError(
+            {'Error': {'Code': 'AccessDeniedException', 'Message': 'denied'}}, 'UpdateItem'
+        )
+        with self.assertRaises(download.ClientError):
+            download.finish_attempt(table, {'pk': 'DL#', 'sk': 'DL#test'}, 'attempt', 'yes', count=1, skipped=0)
 
 
 if __name__ == '__main__':

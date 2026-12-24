@@ -54,7 +54,17 @@ def handler(event, context):
         for item in response['Items']:
             run = item.get('run')
             status = 'on' if run == 'yes' else 'off' if run == 'no' else 'error'
-            source = {'source': item['attrib'], 'status': status}
+            source = {
+                'source': item['attrib'],
+                'status': status,
+                'name': item.get('fname'),
+                'last_attempt': item.get('last_attempt'),
+                'last_result': item.get('last_result'),
+                'last_success': item.get('last_success'),
+                'downloaded_count': int(item['downloaded_count']) if 'downloaded_count' in item else None,
+                'skipped_count': int(item['skipped_count']) if 'skipped_count' in item else None,
+                'last_error': item.get('last_error')
+            }
             if item['kind'] == 'ip':
                 addresses.append(source)
             elif item['kind'] == 'dns':

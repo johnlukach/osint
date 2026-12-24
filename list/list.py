@@ -40,18 +40,23 @@ def handler(event, context):
                 print(f'Skipping {item["sk"]}: invalid run value {run}')
                 continue
 
+        message = {
+            'pk': item['pk'],
+            'sk': item['sk'],
+            'id': int(item['id']),
+            'fname': item['fname'],
+            'link': item['link'],
+            'attrib': item['attrib'],
+            'kind': item['kind'],
+            'run': run
+        }
+        for key in ('column', 'format'):
+            if key in item:
+                message[key] = item[key]
+
         sqs.send_message(
             QueueUrl = os.environ['SQS_QUEUE_URL'],
-            MessageBody = json.dumps({
-                'pk': item['pk'],
-                'sk': item['sk'],
-                'id': int(item['id']),
-                'fname': item['fname'],
-                'link': item['link'],
-                'attrib': item['attrib'],
-                'kind': item['kind'],
-                'run': run
-            })
+            MessageBody = json.dumps(message)
         )
 
         count += 1

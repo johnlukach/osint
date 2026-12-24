@@ -8,7 +8,7 @@ For regular updates, run your requests at 15 minutes past the hour.
 
 1. The `list` Lambda runs at the top of every hour. It reads the `source` table and puts one SQS message on the `osint-download` queue for each feed that should run.
 2. The `download` Lambda picks up each message, fetches the feed, keeps the lines it understands, and uploads `<fname>.csv` to the root of the right bucket.
-3. Files in the addresses and domains buckets are deleted after 1 day, so old indicators age out on their own.
+3. Files in the addresses and domains buckets expire after 2 days, so old indicators age out on their own.
 4. At `:05` each hour (UTC), both builders independently build from the CSVs currently available in S3 and upload `ips/ips.duckdb` and `dns/dns.duckdb`, even if downloads are still queued or in flight.
 5. At `:10`, `update` checks that both database objects were uploaded during that scheduled UTC hour before publishing `ips`, `dns`, and `attrib` in all three regions.
 
@@ -28,7 +28,7 @@ builds; available CSVs are still used.
 | Stack | What's in it |
 | --- | --- |
 | `OsintStack` | GitHub Actions CodeBuild runner and OIDC role used for deployments |
-| `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets with 1 day expiration, plus `osint-built-<region>-<account>` without expiration; no versioning |
+| `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets with 2 day expiration, plus `osint-built-<region>-<account>` without expiration; no versioning |
 | `OsintS3Use1` | Built bucket only in us-east-1, without expiration or versioning |
 | `OsintS3Usw2` | Built bucket only in us-west-2, without expiration or versioning |
 | `OsintDb` | `source` DynamoDB table and three-region `tld` global table |
@@ -198,11 +198,21 @@ duration, memory, and response size as the database and request mix change.
 
 The `attrib` response body is indented JSON with an `attribution` object.
 Its `addresses` and `domains` objects each contain a `count` of source rows
-and a `sources` array of source objects with `source` followed by `status`.
+and a `sources` array of source objects.
 `status` is `on` for `run = yes`, `off` for `run = no`, and `error` for any
 other value, including dates or a missing field. Sources are ordered by status
 (`error`, `off`, then `on`) and alphabetically by `source` within each status.
 Duplicate source rows count separately.
+
+Each source also includes `name`, UTC `last_attempt` and `last_success`,
+`last_result` (`in_progress`, `success`, or `error`), and a short `last_error`.
+`downloaded_count` and `skipped_count` describe the last successful download;
+they are preserved if a later attempt fails. Counts are before database-build
+filtering, and duplicate IP rows are included. Skipped counts exclude comments,
+empty fields, and duplicate DNS entries. Fields without recorded values are
+`null`. An interrupted or unexpectedly failed invocation may remain
+`in_progress` until the next attempt. The response is a snapshot from the last
+successful publication, not live DynamoDB data.
 
 Each region must contain the SSM String parameters `/account/api`,
 `/account/beta`, and `/account/agent`, with the allowed 12-digit account IDs.
@@ -454,21 +464,24 @@ Each feed is one item in the `source` table:
 | `sk` | `DL#feedwalla` | `DL#` + `fname` |
 | `id` | `1` | Integer or digit string, starts at 1. Written into every output line |
 | `fname` | `feedwalla` | Output file is `<fname>.csv` |
-| `link` | `https://api.github.com/repos/jblukach/feedwalla/releases/latest` | Where to download from |
+| `link` | `https://github.com/jblukach/feedwalla/releases/latest/download/feedwalla.txt` | Direct download URL |
 | `attrib` | `https://github.com/jblukach/feedwalla` | Credit for the source |
 | `kind` | `ip` or `dns` | `ip` goes to the addresses bucket, `dns` to domains |
 | `run` | `yes`, `no`, or `YYYY-MM-DD` | See below |
+| `column` | `ip` or `domain` | Optional CSV column to extract; other columns are ignored |
+| `format` | `adblock` | Optional DNS format: keep only simple `||domain^` rules |
 
-If `link` is a GitHub `releases/latest` API URL, the Lambda looks up the release and downloads the first asset attached to it.
-Invalid release JSON, a missing first asset, or a missing/invalid HTTP(S) asset URL
-is handled as a download warning: the source is paused for the day without an
-SQS retry or replacing its existing S3 file.
+Use a direct file URL for GitHub release assets, rather than a release API URL.
 
 ## The run field
 
 - `yes`: download every hour.
 - `no`: never download. Use this to turn a source off.
-- `YYYY-MM-DD`: the last download failed on that day because of an HTTP error, invalid GitHub release metadata, or no valid indicators. These failures set this date in UTC without replacing the existing S3 file. The source is skipped by subsequent scheduled downloads for the rest of that day and tried again the next day. Once a download works, `run` is set back to `yes`.
+- `YYYY-MM-DD`: the last download failed on that day because of an HTTP error or no valid indicators. These failures set this date in UTC without replacing the existing S3 file. The source is skipped for the rest of that day and tried again the next day. Once a download works, `run` is set back to `yes`.
+
+For HTTP errors, the download log includes selected response headers and up to
+2,048 bytes of the response body to help diagnose provider failures. Error
+bodies may contain sensitive information; access to the logs should be limited.
 
 ## Output format
 
@@ -482,6 +495,12 @@ names are rejected. Subdomains are preserved and duplicate domains within a feed
 are written only once. Blank lines, `#`/`!` comments, and inline `#` comments are
 ignored. Empty results warn and pause the source for the day instead of replacing
 an existing S3 file.
+
+For CSV feeds with several indicator or metadata columns, set `column` to the
+exact header to extract only that field. Missing or duplicate headers pause the
+source without replacing its existing file. For `format = adblock`, only simple
+`||domain^` block rules are imported; exceptions, wildcards, modifiers, and
+other filter rules are skipped, so full AdGuard semantics are not preserved.
 
 Everything kept becomes one line:
 

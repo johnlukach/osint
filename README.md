@@ -483,6 +483,24 @@ For HTTP errors, the download log includes selected response headers and up to
 2,048 bytes of the response body to help diagnose provider failures. Error
 bodies may contain sensitive information; access to the logs should be limited.
 
+## Removing a source
+
+1. Set the source's `run` field to `no`. Allow any queued or in-flight
+   downloads for it to finish, and ensure its messages will not be retried or
+   redriven from the DLQ. A download already in progress can upload the CSV
+   and change `run` back to `yes` or a failure date; set it back to `no` and
+   confirm it stays off.
+2. Keep the source row for attribution while its `<fname>.csv` remains in the
+   addresses or domains bucket. Wait for the two-day lifecycle rule to remove
+   the file, or delete it manually after downloads have stopped. Expiration is
+   not immediate: verify the file is absent rather than relying on elapsed time.
+3. Wait for a successful build that started after the CSV disappeared, then
+   delete the source row. Deleting it while a CSV still contains its ID causes
+   the build to fail with a missing attribution error.
+
+The existing search packages can still contain the old data until the next
+successful build and publication.
+
 ## Output format
 
 Lines starting with `#` and blank lines are skipped. There is no per-source parsing code. For `ip` feeds, each line is split on whitespace, `,`, `;`, `|`, and quotes, and the first single IP found is kept. CIDR ranges are skipped and logged as `FORMAT`. That one parser covers plain lists and CSV/TSV feeds where the address is in any column. A feed that lives at several URLs gets one item per URL, each with its own `fname`.

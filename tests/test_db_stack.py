@@ -23,9 +23,9 @@ class DbStackTests(unittest.TestCase):
         parameters = template['Parameters']
         account_parameters = {
             key for key, value in parameters.items()
-            if value.get('Default') in ('/account/agent', '/account/beta')
+            if value.get('Default') in ('/account/agent', '/account/beta', '/account/ioc')
         }
-        self.assertEqual(len(account_parameters), 2)
+        self.assertEqual(len(account_parameters), 3)
         replicas = {replica['Region']: replica for replica in table['Properties']['Replicas']}
         self.assertEqual(set(replicas), {'us-east-1', 'us-east-2', 'us-west-2'})
         for region, replica in replicas.items():

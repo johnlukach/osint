@@ -422,9 +422,9 @@ snapshot item in the `tld` DynamoDB table (`pk = sk = TLD#`), containing a
 that snapshot with a consistent read; it does not call IANA.
 The `tld` table replicates from us-east-2 to us-east-1 and us-west-2 with
 eventual consistency. Each replica's resource policy allows the accounts in
-the us-east-2 `/account/agent` and `/account/beta` SSM parameters to use
-`GetItem` and `Query`. Cross-account callers also need identity-based permission
-and must specify the regional table ARN.
+the us-east-2 `/account/agent`, `/account/beta`, and `/account/ioc` SSM
+parameters to use `GetItem` and `Query`. Cross-account callers also need
+identity-based permission and must specify the regional table ARN.
 The final dot-separated label must match a listed TLD, including punycode TLDs.
 Unknown TLDs are skipped and logged as `TLD` with counts per CSV. This validates
 the root-zone TLD, not domain registration, DNS resolution, or public suffixes

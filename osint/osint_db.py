@@ -33,7 +33,7 @@ class OsintDb(Stack):
 
         accounts = [
             _ssm.StringParameter.value_for_string_parameter(self, f'/account/{name}')
-            for name in ('agent', 'beta')
+            for name in ('agent', 'beta', 'ioc')
         ]
 
         def tld_policy(region):
